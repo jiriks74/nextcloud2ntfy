@@ -245,6 +245,7 @@ def main():
             dsn=config["sentry"]["dsn"],
             environment=config["sentry"]["environment"],
             before_send=sentry_before_send,
+            ignore_errors=[KeyboardInterrupt],
         )
         log.info("Sentry SDK initialized.")
 
