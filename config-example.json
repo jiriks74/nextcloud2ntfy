@@ -15,6 +15,7 @@
   
   "nextcloud_poll_interval_seconds": 60,
   "nextcloud_error_sleep_seconds": 600,
+  "request_timeout_seconds": 30,
   "nextcloud_204_sleep_seconds": 3600,
   
   "rate_limit_sleep_seconds": 600,

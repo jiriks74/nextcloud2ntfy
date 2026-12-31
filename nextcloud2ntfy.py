@@ -80,7 +80,14 @@ def parse_actions(actions: list, nextcloud_auth_header) -> list:
 
 
 def push_to_ntfy(
-    url: str, token: str, topic: str, title: str, click="", message="", actions=[]
+    url: str,
+    token: str,
+    topic: str,
+    title: str,
+    click="",
+    message="",
+    actions=[],
+    timeout=30,
 ) -> requests.Response:
     jsonData = {
         "topic": f"{topic}",
@@ -92,10 +99,13 @@ def push_to_ntfy(
 
     if token != "":
         response = requests.post(
-            url, data=json.dumps(jsonData), headers={"Authorization": f"Bearer {token}"}
+            url,
+            data=json.dumps(jsonData),
+            headers={"Authorization": f"Bearer {token}"},
+            timeout=timeout,
         )
     else:
-        response = requests.post(url, data=json.dumps(jsonData))
+        response = requests.post(url, data=json.dumps(jsonData), timeout=timeout)
 
     return response
 
@@ -154,6 +164,7 @@ def load_config(config_file: str) -> dict:
         "heartbeat_interval": 30,
         "nextcloud_poll_interval_seconds": 60,
         "nextcloud_error_sleep_seconds": 600,
+        "request_timeout_seconds": 30,
         "nextcloud_204_sleep_seconds": 3600,
         "rate_limit_sleep_seconds": 600,
         "sentry": {
@@ -174,7 +185,7 @@ def load_config(config_file: str) -> dict:
                 config_data[key] = value
 
         if config_data["ntfy_auth"] == False:
-            config_data["ntfy_token"] == ""
+            config_data["ntfy_token"] = ""
         elif config_data["ntfy_auth"] == True and (
             config_data["ntfy_token"] == ""
             or config_data["ntfy_token"] == "authentication_token"):
@@ -203,11 +214,19 @@ def load_config(config_file: str) -> dict:
         return default_config
 
 
-def monitoring_heartbeat(url, interval):
+def monitoring_heartbeat(url, interval, timeout=30):
     while True:
-        response = requests.get(url)
-        log.info("Sent heartbeat.")
-        log.debug(f"Response: {response}")
+        try:
+            response = requests.get(url, timeout=timeout)
+            if response.ok:
+                log.info("Sent heartbeat.")
+            else:
+                log.warning(
+                    f"Heartbeat request failed. Response code: {response.status_code}."
+                )
+            log.debug(f"Response: {response}")
+        except requests.exceptions.RequestException as e:
+            log.error(f"Error sending heartbeat: {e}")
         sleep(interval)
 
 def main():
@@ -232,10 +251,15 @@ def main():
     log.info("Started Nextcloud to ntfy.sh notification bridge.")
 
     if config["heartbeat"] == True:
-        heartbeat = threading.Thread(target=monitoring_heartbeat,
+        heartbeat = threading.Thread(
+            target=monitoring_heartbeat,
             daemon=True,
-            args=("https://uptime.stfka.eu/api/push/pRCW5ARYxn?status=up&msg=OK&ping=",
-            config["heartbeat_interval"]))
+            args=(
+                config["heartbeat_url"],
+                config["heartbeat_interval"],
+                config["request_timeout_seconds"],
+            ),
+        )
         heartbeat.start()
 
     last_datetime = datetime.fromisoformat("1970-01-01T00:00:00Z")
@@ -251,9 +275,18 @@ def main():
             response = requests.get(
                 f"{config['nextcloud_base_url']}{config['nextcloud_notification_path']}",
                 headers=nextcloud_request_headers,
+                timeout=config["request_timeout_seconds"],
             )
-        except requests.exceptions.SSLError as e:
-            log.error(f"SSL error fetching notifications. Maybe the server/proxy is down?\n{e}")
+        except requests.exceptions.RequestException as e:
+            log.error(
+                f"Error fetching notifications. Maybe the server/proxy is down?\n{e}"
+            )
+            log.warning(
+                f"Sleeping for {config['nextcloud_error_sleep_seconds']} seconds."
+            )
+            sleep(config["nextcloud_error_sleep_seconds"])
+            continue
+
         if not response.ok:
             log.error(
                 f"Error while fetching notifications. Response code: {response.status_code}."
@@ -264,28 +297,38 @@ def main():
             sleep(config["nextcloud_error_sleep_seconds"])
             continue
 
-        elif response.status_code == 204:
+        if response.status_code == 204:
             log.debug(
                 f"Got code 204 while fetching notifications. Sleeping for {config['nextcloud_204_sleep_seconds']/60/60} hour(s)."
             )
+            sleep(config["nextcloud_204_sleep_seconds"])
+            continue
 
-        log.debug(f"Got resonse code: {response.status_code}")
+        log.debug(f"Got response code: {response.status_code}")
 
         log.debug(f"Received data:\n{response.text}")
         try:
             data = json.loads(response.text)
-        except Exception as e:
+            notifications = data["ocs"]["data"]
+            if not isinstance(notifications, list):
+                raise TypeError("'ocs.data' is not a list")
+        except (json.JSONDecodeError, KeyError, TypeError) as e:
             log.error("Error parsing response from Nextcloud!")
             log.error(f"Response code: {response.status_code}")
             log.error(f"Response body:\n{response.text}")
             log.error("=====================================")
             log.error(f"Exception:\n{e}")
+            log.warning(
+                f"Sleeping for {config['nextcloud_error_sleep_seconds']} seconds."
+            )
+            sleep(config["nextcloud_error_sleep_seconds"])
+            continue
 
-        for notification in reversed(data["ocs"]["data"]):
-            if datetime.fromisoformat(notification["datetime"]) <= last_datetime:
+        for notification in reversed(notifications):
+            notification_datetime = datetime.fromisoformat(notification["datetime"])
+            if notification_datetime <= last_datetime:
                 log.debug("No new notifications.")
                 continue
-            last_datetime = datetime.fromisoformat(notification["datetime"])
             log.info("New notifications received.")
 
             title = ""
@@ -316,29 +359,57 @@ def main():
 
             log.info("Pushing notification to ntfy.")
 
-            response = push_to_ntfy(
-                config["ntfy_base_url"],
-                config["ntfy_token"],
-                config["ntfy_topic"],
-                title,
-                notification["link"],
-                message,
-                actions,
-            )
-            if response.status_code == 429:
-                log.error(
-                    f"Error pushing notification to {config['ntfy_base_url']}: Too Many Requests."
-                )
-                log.warning(
-                    f"Sleeping for {config['rate_limit_sleep_seconds']} seconds."
-                )
-            elif not response.ok:
-                log.critical(
-                    f"Unknown erroro while pushing notification to {config['ntfy_base_url']}. Error code: {response.status_code}."
-                )
-                log.critical(f"Response: {response.text}")
-                log.error("Stopping.")
-                exit(1)
+            while True:
+                try:
+                    response = push_to_ntfy(
+                        config["ntfy_base_url"],
+                        config["ntfy_token"],
+                        config["ntfy_topic"],
+                        title,
+                        notification["link"],
+                        message,
+                        actions,
+                        timeout=config["request_timeout_seconds"],
+                    )
+                except requests.exceptions.RequestException as e:
+                    log.error(
+                        f"Error pushing notification to {config['ntfy_base_url']}: {e}"
+                    )
+                    log.warning(
+                        f"Sleeping for {config['rate_limit_sleep_seconds']} seconds."
+                    )
+                    sleep(config["rate_limit_sleep_seconds"])
+                    continue
+
+                if response.status_code == 429:
+                    log.error(
+                        f"Error pushing notification to {config['ntfy_base_url']}: Too Many Requests."
+                    )
+                    log.warning(
+                        f"Sleeping for {config['rate_limit_sleep_seconds']} seconds."
+                    )
+                    sleep(config["rate_limit_sleep_seconds"])
+                    continue
+                elif response.status_code >= 500:
+                    log.error(
+                        f"Server error while pushing notification to {config['ntfy_base_url']}. Error code: {response.status_code}."
+                    )
+                    log.warning(
+                        f"Sleeping for {config['rate_limit_sleep_seconds']} seconds."
+                    )
+                    sleep(config["rate_limit_sleep_seconds"])
+                    continue
+                elif not response.ok:
+                    log.critical(
+                        f"Unknown error while pushing notification to {config['ntfy_base_url']}. Error code: {response.status_code}."
+                    )
+                    log.critical(f"Response: {response.text}")
+                    log.error("Stopping.")
+                    exit(1)
+
+                break
+
+            last_datetime = notification_datetime
 
         sleep(config["nextcloud_poll_interval_seconds"])
 
